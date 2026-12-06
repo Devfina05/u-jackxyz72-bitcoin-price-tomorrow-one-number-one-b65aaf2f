@@ -26,9 +26,18 @@ short of the shelf: shelf minus a small margin.
 
 No network is used: every input is a constant baked in at build time,
 because the grading sandbox runs with no network.
+
+Usage:
+  python3 main.py            write /output/entry.txt (default mode)
+  python3 main.py --verify   re-derive the call from the constants,
+                             validate the entry, re-write the file and
+                             print one verification line per check
 """
 
+import argparse
 import os
+import re
+import sys
 
 # --- Observed market levels (USD), 6 December 2026 ~02:00 UTC --------
 FLUSH_HIGH = 59_600   # where the two-day flush started (2 Dec area)
@@ -55,17 +64,125 @@ ENTRY = (
     f"toward the {SHELF:,} breakdown shelf."
 )
 
+PRICE_RE = re.compile(r"\$(\d{1,3}(?:,\d{3})*)")
 
-def main() -> None:
-    assert 1 <= len(ENTRY) <= 280, f"entry is {len(ENTRY)} chars"
-    assert ENTRY.count("$") == 1, "entry must carry exactly one price"
+
+# --- Input validation --------------------------------------------------
+def validate_levels() -> None:
+    """Validate the baked-in market constants before any output."""
+    for name, value in (
+        ("FLUSH_HIGH", FLUSH_HIGH),
+        ("FLUSH_LOW", FLUSH_LOW),
+        ("CURRENT", CURRENT),
+        ("SHELF", SHELF),
+    ):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"{name} must be an int, got {value!r}")
+        if value <= 0:
+            raise ValueError(f"{name} must be positive, got {value}")
+    if not FLUSH_LOW < FLUSH_HIGH:
+        raise ValueError("FLUSH_LOW must be below FLUSH_HIGH")
+    if not FLUSH_LOW <= CURRENT <= FLUSH_HIGH:
+        raise ValueError("CURRENT must sit inside the flush range")
+    if not 0 < drop_pct < 100:
+        raise ValueError(f"drop_pct out of range: {drop_pct}")
+    if not 0 < MARGIN_BELOW_SHELF < SHELF:
+        raise ValueError("MARGIN_BELOW_SHELF out of range")
+    if not FLUSH_LOW < target < SHELF:
+        raise ValueError(
+            f"target {target} must sit above the flush low and "
+            f"below the shelf {SHELF}"
+        )
+
+
+def validate_entry(entry: str) -> list[str]:
+    """Validate the entry text; return a list of failure messages."""
+    failures: list[str] = []
+    if not isinstance(entry, str) or not entry:
+        failures.append("entry is empty")
+        return failures
+    if not 1 <= len(entry) <= 280:
+        failures.append(f"entry is {len(entry)} chars, must be 1-280")
+    prices = PRICE_RE.findall(entry)
+    if len(prices) != 1:
+        failures.append(f"entry must carry exactly one price, found {len(prices)}")
+    elif int(prices[0].replace(",", "")) != target:
+        failures.append(
+            f"entry price ${prices[0]} does not match derived target ${target:,}"
+        )
+    if entry.count("$") != 1:
+        failures.append(f"entry has {entry.count('$')} '$' signs, must be 1")
+    if entry.count(".") < 1 or not entry.endswith("."):
+        failures.append("entry must end with a full stop")
+    return failures
+
+
+def write_entry() -> str:
+    """Write ENTRY to /output/entry.txt and return the path."""
+    validate_levels()
+    failures = validate_entry(ENTRY)
+    if failures:
+        raise ValueError("invalid entry: " + "; ".join(failures))
     out_dir = "/output"
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "entry.txt")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(ENTRY)
+    return path
+
+
+def verify() -> int:
+    """Re-derive the call, validate it, rewrite the file, print checks."""
+    try:
+        validate_levels()
+    except ValueError as exc:
+        print(f"verify: levels FAIL: {exc}")
+        return 1
+    print(
+        f"verify: levels OK "
+        f"(flush {FLUSH_HIGH:,} -> {FLUSH_LOW:,}, current {CURRENT:,}, "
+        f"shelf {SHELF:,})"
+    )
+    print(f"verify: drop {drop_pct}% within 0-100 OK")
+    print(
+        f"verify: target {target:,} == SHELF {SHELF:,} "
+        f"- MARGIN {MARGIN_BELOW_SHELF} OK"
+    )
+    failures = validate_entry(ENTRY)
+    if failures:
+        for failure in failures:
+            print(f"verify: entry FAIL: {failure}")
+        return 1
+    print(f"verify: entry length {len(ENTRY)} chars (<= 280) OK")
+    print(f"verify: exactly one price (${target:,}) OK")
+    path = write_entry()
+    with open(path, encoding="utf-8") as fh:
+        on_disk = fh.read()
+    if on_disk != ENTRY:
+        print("verify: entry.txt on disk does NOT match computed ENTRY FAIL")
+        return 1
+    print(f"verify: {path} matches computed ENTRY byte-for-byte OK")
+    print(f"verify: {ENTRY}")
+    print("verify: ALL CHECKS PASSED")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Write the Bitcoin price call to /output/entry.txt."
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="re-derive the call, validate it, and print verification lines",
+    )
+    args = parser.parse_args(argv)
+    if args.verify:
+        return verify()
+    write_entry()
     print(ENTRY)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
